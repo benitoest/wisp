@@ -27,7 +27,21 @@ async fn stream_handler(
 ) -> Result<()> {
 	match packet.stream_type {
 		StreamType::Tcp => {
-			let mut socket = Socket::builder().connect(packet.host, packet.port)?;
+			let mut socket = match Socket::builder().connect(&packet.host, packet.port) {
+				Ok(s) => s,
+				Err(e) => {
+					console_warn!("Connect error for {}:{}: {:?}", packet.host, packet.port, e);
+					let _ = stream.close(CloseReason::ServerStreamConnectionRefused).await;
+					return Err(e);
+				}
+			};
+
+			if let Err(e) = socket.opened().await {
+				console_warn!("Socket open failed for {}:{}: {:?}", packet.host, packet.port, e);
+				let _ = stream.close(CloseReason::ServerStreamConnectionRefused).await;
+				return Err(e);
+			}
+
 			let mut wisp_socket = stream.into_async_rw().compat();
 			tokio::io::copy_bidirectional(&mut socket, &mut wisp_socket).await?;
 		}
@@ -55,7 +69,7 @@ async fn ws_handler(ws: WebSocket, env: Env) -> Result<()> {
 		console_warn!("Mux future result: {:?}", fut.await);
 	});
 
-	let connected_vec = Arc::new(Mutex::new(Vec::new()));
+	let active_streams = Arc::new(Mutex::new(0usize));
 
 	let allowed_host_regex = env.var("allowed_host_regex").ok().and_then(|x| {
 		let regex = Regex::try_from(x.to_string()).ok();
@@ -66,35 +80,38 @@ async fn ws_handler(ws: WebSocket, env: Env) -> Result<()> {
 	});
 
 	while let Some((packet, stream)) = server.wait_for_stream().await {
-		let connected_vec = connected_vec.clone();
-		let stream_ident = (packet.host.clone(), packet.port);
-		let mut locked = connected_vec.lock().await;
-		if locked.contains(&stream_ident) || locked.len() >= 6 {
-			stream
-				.close(CloseReason::ServerStreamThrottled)
-				.await
-				.map_err(to_worker)?;
-			console_warn!("Blocked stream creation because one stream for that combo was already created or too many sockets were created");
-			continue;
-		}
 		if let Some(ref regex) = allowed_host_regex {
 			if !regex.is_match(&packet.host) {
 				stream
 					.close(CloseReason::ServerStreamBlockedAddress)
 					.await
 					.map_err(to_worker)?;
+				continue;
 			}
 		}
-		locked.push(stream_ident.clone());
-		drop(locked);
-		console_log!("Created stream");
+
+		let mut count = active_streams.lock().await;
+		if *count >= 6 {
+			stream
+				.close(CloseReason::ServerStreamThrottled)
+				.await
+				.map_err(to_worker)?;
+			console_warn!("Blocked stream creation: max 6 concurrent Cloudflare sockets reached");
+			continue;
+		}
+		*count += 1;
+		drop(count);
+
+		let active_streams = active_streams.clone();
+		console_log!("Created stream to {}:{}", packet.host, packet.port);
 		spawn_local(async move {
 			console_warn!(
 				"Stream handle future result: {:?}",
 				stream_handler(packet, stream).await
 			);
-			connected_vec.lock().await.retain(|x| *x != stream_ident);
-		})
+			let mut count = active_streams.lock().await;
+			*count = count.saturating_sub(1);
+		});
 	}
 
 	Ok(())
